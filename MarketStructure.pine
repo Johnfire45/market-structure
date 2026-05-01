@@ -1,0 +1,719 @@
+//@version=6
+indicator("Confirmed Market Structure - HH HL LH LL BOS CHoCH", overlay=true, max_labels_count=500, max_lines_count=500)
+
+// =====================================================
+// CORE IDEA
+// =====================================================
+//
+// HH / LL:
+// Confirmed when the first valid opposite pullback starts.
+//
+// HL / LH:
+// Only pending during pullback.
+// Confirmed only when BOS happens.
+//
+// Bullish BOS:
+// Confirmed HH exists.
+// Pending HL exists.
+// Price closes above confirmed HH.
+// Then pending HL becomes confirmed HL.
+//
+// Bearish BOS:
+// Confirmed LL exists.
+// Pending LH exists.
+// Price closes below confirmed LL.
+// Then pending LH becomes confirmed LH.
+//
+// Bullish CHoCH:
+// Bearish structure exists.
+// Price closes above confirmed LH for 2 consecutive closes.
+// Then last confirmed LL becomes confirmed HL.
+//
+// Bearish CHoCH:
+// Bullish structure exists.
+// Price closes below confirmed HL for 2 consecutive closes.
+// Then last confirmed HH becomes confirmed LH.
+// =====================================================
+
+// =====================================================
+// CONSTANTS
+// =====================================================
+
+NEUTRAL = 0
+BULL_IMPULSE = 1
+BULL_PULLBACK = 2
+BEAR_IMPULSE = -1
+BEAR_PULLBACK = -2
+
+BOS = "BOS"
+CHOCH = "CHoCH"
+
+// =====================================================
+// INPUTS
+// =====================================================
+
+useStrictPullback = input.bool(true, "Use Strict 2-Candle Pullback")
+
+maxChochConfirmBars = input.int(5, "Max Bars To Confirm CHoCH", minval=1)
+
+showStructureLabels = input.bool(true, "Show HH / HL / LH / LL")
+showBosChoch = input.bool(true, "Show BOS / CHoCH")
+showPendingLevels = input.bool(false, "Show Pending HL / LH")
+
+bullColor = input.color(color.green, "Bullish Color")
+bearColor = input.color(color.red, "Bearish Color")
+pendingColor = input.color(color.gray, "Pending Level Color")
+
+// =====================================================
+// STRICT PULLBACK CONDITIONS
+// =====================================================
+//
+// Valid bullish pullback after bearish impulse:
+// candle 1 bullish, candle 2 bullish,
+// candle 2 closes above candle 1 high.
+//
+// Valid bearish pullback after bullish impulse:
+// candle 1 bearish, candle 2 bearish,
+// candle 2 closes below candle 1 low.
+// =====================================================
+
+strictBullishPullback =
+     close[1] > open[1] and
+     close > open and
+     close > high[1]
+
+strictBearishPullback =
+     close[1] < open[1] and
+     close < open and
+     close < low[1]
+
+simpleBullishPullback =
+     close > close[1] and
+     close[1] > close[2]
+
+simpleBearishPullback =
+     close < close[1] and
+     close[1] < close[2]
+
+// After bearish impulse, bullish pullback confirms LL.
+bearPullbackStarted =
+     useStrictPullback ? strictBullishPullback : simpleBullishPullback
+
+// After bullish impulse, bearish pullback confirms HH.
+bullPullbackStarted =
+     useStrictPullback ? strictBearishPullback : simpleBearishPullback
+
+// =====================================================
+// STRUCTURE STATE
+// =====================================================
+
+var int structureState = NEUTRAL
+
+// Confirmed bullish side.
+var float lastConfirmedHH = na
+var int lastConfirmedHHBar = na
+var label lastConfirmedHHLabel = na
+
+var float lastConfirmedHL = na
+var int lastConfirmedHLBar = na
+var label lastConfirmedHLLabel = na
+
+// Confirmed bearish side.
+var float lastConfirmedLH = na
+var int lastConfirmedLHBar = na
+var label lastConfirmedLHLabel = na
+
+var float lastConfirmedLL = na
+var int lastConfirmedLLBar = na
+var label lastConfirmedLLLabel = na
+
+// Active bullish impulse and pending HL.
+var float bullImpulseHigh = na
+var int bullImpulseHighBar = na
+
+var float pendingHL = na
+var int pendingHLBar = na
+var bool pendingHLActive = false
+
+// Active bearish impulse and pending LH.
+var float bearImpulseLow = na
+var int bearImpulseLowBar = na
+
+var float pendingLH = na
+var int pendingLHBar = na
+var bool pendingLHActive = false
+
+// Event flags.
+var bool bullishBOS = false
+var bool bearishBOS = false
+var bool bullishCHoCH = false
+var bool bearishCHoCH = false
+
+bullishBOS := false
+bearishBOS := false
+bullishCHoCH := false
+bearishCHoCH := false
+
+// =====================================================
+// CHOCH CANDIDATE STATE
+// =====================================================
+
+var bool pendingBullishChoch = false
+var float pendingBullishChochLevel = na
+var int pendingBullishChochLevelBar = na
+var int pendingBullishChochStartBar = na
+var float pendingBullishImpulseHigh = na
+var int pendingBullishImpulseHighBar = na
+
+var bool pendingBearishChoch = false
+var float pendingBearishChochLevel = na
+var int pendingBearishChochLevelBar = na
+var int pendingBearishChochStartBar = na
+var float pendingBearishImpulseLow = na
+var int pendingBearishImpulseLowBar = na
+
+// =====================================================
+// INITIAL SEED
+// =====================================================
+//
+// No pivots are used.
+// The script needs an initial leg to begin tracking.
+// The seed only starts tracking.
+// It does not print BOS or CHoCH.
+// =====================================================
+
+canSeedBullish =
+     structureState == NEUTRAL and
+     close > open
+
+canSeedBearish =
+     structureState == NEUTRAL and
+     close < open
+
+if canSeedBullish
+    structureState := BULL_IMPULSE
+    bullImpulseHigh := high
+    bullImpulseHighBar := bar_index
+    pendingHL := na
+    pendingHLBar := na
+    pendingHLActive := false
+
+if canSeedBearish
+    structureState := BEAR_IMPULSE
+    bearImpulseLow := low
+    bearImpulseLowBar := bar_index
+    pendingLH := na
+    pendingLHBar := na
+    pendingLHActive := false
+
+// =====================================================
+// CHOCH CANDIDATE CREATION
+// =====================================================
+//
+// Bullish CHoCH:
+// bearish structure breaks confirmed LH.
+//
+// Bearish CHoCH:
+// bullish structure breaks confirmed HL.
+// =====================================================
+
+rawBullishChochBreak =
+     (structureState == BEAR_IMPULSE or structureState == BEAR_PULLBACK) and
+     not na(lastConfirmedLH) and
+     close > lastConfirmedLH and
+     close[1] <= lastConfirmedLH
+
+rawBearishChochBreak =
+     (structureState == BULL_IMPULSE or structureState == BULL_PULLBACK) and
+     not na(lastConfirmedHL) and
+     close < lastConfirmedHL and
+     close[1] >= lastConfirmedHL
+
+if rawBullishChochBreak
+    pendingBullishChoch := true
+    pendingBullishChochLevel := lastConfirmedLH
+    pendingBullishChochLevelBar := lastConfirmedLHBar
+    pendingBullishChochStartBar := bar_index
+    pendingBullishImpulseHigh := high
+    pendingBullishImpulseHighBar := bar_index
+
+    pendingBearishChoch := false
+    pendingBearishChochLevel := na
+    pendingBearishChochLevelBar := na
+    pendingBearishChochStartBar := na
+    pendingBearishImpulseLow := na
+    pendingBearishImpulseLowBar := na
+
+if rawBearishChochBreak
+    pendingBearishChoch := true
+    pendingBearishChochLevel := lastConfirmedHL
+    pendingBearishChochLevelBar := lastConfirmedHLBar
+    pendingBearishChochStartBar := bar_index
+    pendingBearishImpulseLow := low
+    pendingBearishImpulseLowBar := bar_index
+
+    pendingBullishChoch := false
+    pendingBullishChochLevel := na
+    pendingBullishChochLevelBar := na
+    pendingBullishChochStartBar := na
+    pendingBullishImpulseHigh := na
+    pendingBullishImpulseHighBar := na
+
+// Track CHoCH impulse extremes while waiting for second close.
+
+if pendingBullishChoch
+    if na(pendingBullishImpulseHigh) or high > pendingBullishImpulseHigh
+        pendingBullishImpulseHigh := high
+        pendingBullishImpulseHighBar := bar_index
+
+if pendingBearishChoch
+    if na(pendingBearishImpulseLow) or low < pendingBearishImpulseLow
+        pendingBearishImpulseLow := low
+        pendingBearishImpulseLowBar := bar_index
+
+// =====================================================
+// CONFIRM BULLISH CHOCH
+// =====================================================
+
+if pendingBullishChoch
+    bool confirmed =
+         close > pendingBullishChochLevel and
+         close[1] > pendingBullishChochLevel
+
+    bool invalidated =
+         close < pendingBullishChochLevel
+
+    bool expired =
+         bar_index - pendingBullishChochStartBar > maxChochConfirmBars
+
+    if confirmed
+        bullishCHoCH := true
+
+        if showBosChoch
+            line.new(
+                 x1=pendingBullishChochLevelBar,
+                 y1=pendingBullishChochLevel,
+                 x2=bar_index,
+                 y2=pendingBullishChochLevel,
+                 color=bullColor,
+                 width=1
+            )
+
+            label.new(
+                 x=bar_index,
+                 y=pendingBullishChochLevel,
+                 text=CHOCH,
+                 style=label.style_label_down,
+                 color=bullColor,
+                 textcolor=color.white,
+                 size=size.tiny
+            )
+
+        // Bullish CHoCH converts last confirmed LL into confirmed HL.
+        if not na(lastConfirmedLL)
+            if not na(lastConfirmedLLLabel)
+                label.delete(lastConfirmedLLLabel)
+
+            if showStructureLabels
+                lastConfirmedHLLabel := label.new(
+                     x=lastConfirmedLLBar,
+                     y=lastConfirmedLL,
+                     text="HL",
+                     style=label.style_label_up,
+                     color=bullColor,
+                     textcolor=color.white,
+                     size=size.tiny
+                )
+
+            lastConfirmedHL := lastConfirmedLL
+            lastConfirmedHLBar := lastConfirmedLLBar
+
+        // Clear bearish side after conversion.
+        lastConfirmedLL := na
+        lastConfirmedLLBar := na
+        lastConfirmedLLLabel := na
+
+        lastConfirmedLH := na
+        lastConfirmedLHBar := na
+        lastConfirmedLHLabel := na
+
+        // New bullish phase must build a new HH first.
+        lastConfirmedHH := na
+        lastConfirmedHHBar := na
+        lastConfirmedHHLabel := na
+
+        pendingHL := na
+        pendingHLBar := na
+        pendingHLActive := false
+
+        pendingLH := na
+        pendingLHBar := na
+        pendingLHActive := false
+
+        // Start bullish impulse from CHoCH move.
+        structureState := BULL_IMPULSE
+        bullImpulseHigh := pendingBullishImpulseHigh
+        bullImpulseHighBar := pendingBullishImpulseHighBar
+
+        bearImpulseLow := na
+        bearImpulseLowBar := na
+
+        pendingBullishChoch := false
+        pendingBullishChochLevel := na
+        pendingBullishChochLevelBar := na
+        pendingBullishChochStartBar := na
+        pendingBullishImpulseHigh := na
+        pendingBullishImpulseHighBar := na
+
+    else if invalidated or expired
+        pendingBullishChoch := false
+        pendingBullishChochLevel := na
+        pendingBullishChochLevelBar := na
+        pendingBullishChochStartBar := na
+        pendingBullishImpulseHigh := na
+        pendingBullishImpulseHighBar := na
+
+// =====================================================
+// CONFIRM BEARISH CHOCH
+// =====================================================
+
+if pendingBearishChoch
+    bool confirmed =
+         close < pendingBearishChochLevel and
+         close[1] < pendingBearishChochLevel
+
+    bool invalidated =
+         close > pendingBearishChochLevel
+
+    bool expired =
+         bar_index - pendingBearishChochStartBar > maxChochConfirmBars
+
+    if confirmed
+        bearishCHoCH := true
+
+        if showBosChoch
+            line.new(
+                 x1=pendingBearishChochLevelBar,
+                 y1=pendingBearishChochLevel,
+                 x2=bar_index,
+                 y2=pendingBearishChochLevel,
+                 color=bearColor,
+                 width=1
+            )
+
+            label.new(
+                 x=bar_index,
+                 y=pendingBearishChochLevel,
+                 text=CHOCH,
+                 style=label.style_label_up,
+                 color=bearColor,
+                 textcolor=color.white,
+                 size=size.tiny
+            )
+
+        // Bearish CHoCH converts last confirmed HH into confirmed LH.
+        if not na(lastConfirmedHH)
+            if not na(lastConfirmedHHLabel)
+                label.delete(lastConfirmedHHLabel)
+
+            if showStructureLabels
+                lastConfirmedLHLabel := label.new(
+                     x=lastConfirmedHHBar,
+                     y=lastConfirmedHH,
+                     text="LH",
+                     style=label.style_label_down,
+                     color=bearColor,
+                     textcolor=color.white,
+                     size=size.tiny
+                )
+
+            lastConfirmedLH := lastConfirmedHH
+            lastConfirmedLHBar := lastConfirmedHHBar
+
+        // Clear bullish side after conversion.
+        lastConfirmedHH := na
+        lastConfirmedHHBar := na
+        lastConfirmedHHLabel := na
+
+        lastConfirmedHL := na
+        lastConfirmedHLBar := na
+        lastConfirmedHLLabel := na
+
+        // New bearish phase must build a new LL first.
+        lastConfirmedLL := na
+        lastConfirmedLLBar := na
+        lastConfirmedLLLabel := na
+
+        pendingHL := na
+        pendingHLBar := na
+        pendingHLActive := false
+
+        pendingLH := na
+        pendingLHBar := na
+        pendingLHActive := false
+
+        // Start bearish impulse from CHoCH move.
+        structureState := BEAR_IMPULSE
+        bearImpulseLow := pendingBearishImpulseLow
+        bearImpulseLowBar := pendingBearishImpulseLowBar
+
+        bullImpulseHigh := na
+        bullImpulseHighBar := na
+
+        pendingBearishChoch := false
+        pendingBearishChochLevel := na
+        pendingBearishChochLevelBar := na
+        pendingBearishChochStartBar := na
+        pendingBearishImpulseLow := na
+        pendingBearishImpulseLowBar := na
+
+    else if invalidated or expired
+        pendingBearishChoch := false
+        pendingBearishChochLevel := na
+        pendingBearishChochLevelBar := na
+        pendingBearishChochStartBar := na
+        pendingBearishImpulseLow := na
+        pendingBearishImpulseLowBar := na
+
+// =====================================================
+// BOS CONDITIONS
+// =====================================================
+//
+// Bullish BOS:
+// confirmed HH exists.
+// pending HL exists.
+// close breaks above confirmed HH.
+// then pending HL becomes confirmed HL.
+//
+// Bearish BOS:
+// confirmed LL exists.
+// pending LH exists.
+// close breaks below confirmed LL.
+// then pending LH becomes confirmed LH.
+// =====================================================
+
+rawBullishBOSBreak =
+     structureState == BULL_PULLBACK and
+     not na(lastConfirmedHH) and
+     pendingHLActive and
+     close > lastConfirmedHH and
+     close[1] <= lastConfirmedHH
+
+rawBearishBOSBreak =
+     structureState == BEAR_PULLBACK and
+     not na(lastConfirmedLL) and
+     pendingLHActive and
+     close < lastConfirmedLL and
+     close[1] >= lastConfirmedLL
+
+// =====================================================
+// HANDLE BULLISH BOS
+// =====================================================
+
+if rawBullishBOSBreak
+    bullishBOS := true
+
+    if showBosChoch
+        line.new(
+             x1=lastConfirmedHHBar,
+             y1=lastConfirmedHH,
+             x2=bar_index,
+             y2=lastConfirmedHH,
+             color=bullColor,
+             width=1
+        )
+
+        label.new(
+             x=bar_index,
+             y=lastConfirmedHH,
+             text=BOS,
+             style=label.style_label_down,
+             color=bullColor,
+             textcolor=color.white,
+             size=size.tiny
+        )
+
+    // BOS confirms pending HL.
+    if showStructureLabels and not na(pendingHL)
+        lastConfirmedHLLabel := label.new(
+             x=pendingHLBar,
+             y=pendingHL,
+             text="HL",
+             style=label.style_label_up,
+             color=bullColor,
+             textcolor=color.white,
+             size=size.tiny
+        )
+
+    lastConfirmedHL := pendingHL
+    lastConfirmedHLBar := pendingHLBar
+
+    // Start new bullish impulse.
+    structureState := BULL_IMPULSE
+    bullImpulseHigh := high
+    bullImpulseHighBar := bar_index
+
+    pendingHL := na
+    pendingHLBar := na
+    pendingHLActive := false
+
+// =====================================================
+// HANDLE BEARISH BOS
+// =====================================================
+
+if rawBearishBOSBreak
+    bearishBOS := true
+
+    if showBosChoch
+        line.new(
+             x1=lastConfirmedLLBar,
+             y1=lastConfirmedLL,
+             x2=bar_index,
+             y2=lastConfirmedLL,
+             color=bearColor,
+             width=1
+        )
+
+        label.new(
+             x=bar_index,
+             y=lastConfirmedLL,
+             text=BOS,
+             style=label.style_label_up,
+             color=bearColor,
+             textcolor=color.white,
+             size=size.tiny
+        )
+
+    // BOS confirms pending LH.
+    if showStructureLabels and not na(pendingLH)
+        lastConfirmedLHLabel := label.new(
+             x=pendingLHBar,
+             y=pendingLH,
+             text="LH",
+             style=label.style_label_down,
+             color=bearColor,
+             textcolor=color.white,
+             size=size.tiny
+        )
+
+    lastConfirmedLH := pendingLH
+    lastConfirmedLHBar := pendingLHBar
+
+    // Start new bearish impulse.
+    structureState := BEAR_IMPULSE
+    bearImpulseLow := low
+    bearImpulseLowBar := bar_index
+
+    pendingLH := na
+    pendingLHBar := na
+    pendingLHActive := false
+
+// =====================================================
+// CONTINUOUS LEG TRACKING
+// =====================================================
+
+// -------------------------
+// Bullish impulse tracking
+// -------------------------
+
+if structureState == BULL_IMPULSE
+    if na(bullImpulseHigh) or high > bullImpulseHigh
+        bullImpulseHigh := high
+        bullImpulseHighBar := bar_index
+
+    if bullPullbackStarted
+        // Valid bearish pullback confirms HH.
+        if showStructureLabels and not na(bullImpulseHigh)
+            lastConfirmedHHLabel := label.new(
+                 x=bullImpulseHighBar,
+                 y=bullImpulseHigh,
+                 text="HH",
+                 style=label.style_label_down,
+                 color=bullColor,
+                 textcolor=color.white,
+                 size=size.tiny
+            )
+
+        lastConfirmedHH := bullImpulseHigh
+        lastConfirmedHHBar := bullImpulseHighBar
+
+        // Pullback low is pending HL, not confirmed yet.
+        float initialPendingHL = low <= low[1] ? low : low[1]
+        int initialPendingHLBar = low <= low[1] ? bar_index : bar_index - 1
+
+        pendingHL := initialPendingHL
+        pendingHLBar := initialPendingHLBar
+        pendingHLActive := true
+
+        structureState := BULL_PULLBACK
+
+// -------------------------
+// Bullish pullback tracking
+// -------------------------
+
+if structureState == BULL_PULLBACK and not bullishBOS
+    if pendingHLActive
+        if na(pendingHL) or low < pendingHL
+            pendingHL := low
+            pendingHLBar := bar_index
+
+// -------------------------
+// Bearish impulse tracking
+// -------------------------
+
+if structureState == BEAR_IMPULSE
+    if na(bearImpulseLow) or low < bearImpulseLow
+        bearImpulseLow := low
+        bearImpulseLowBar := bar_index
+
+    if bearPullbackStarted
+        // Valid bullish pullback confirms LL.
+        if showStructureLabels and not na(bearImpulseLow)
+            lastConfirmedLLLabel := label.new(
+                 x=bearImpulseLowBar,
+                 y=bearImpulseLow,
+                 text="LL",
+                 style=label.style_label_up,
+                 color=bearColor,
+                 textcolor=color.white,
+                 size=size.tiny
+            )
+
+        lastConfirmedLL := bearImpulseLow
+        lastConfirmedLLBar := bearImpulseLowBar
+
+        // Pullback high is pending LH, not confirmed yet.
+        float initialPendingLH = high >= high[1] ? high : high[1]
+        int initialPendingLHBar = high >= high[1] ? bar_index : bar_index - 1
+
+        pendingLH := initialPendingLH
+        pendingLHBar := initialPendingLHBar
+        pendingLHActive := true
+
+        structureState := BEAR_PULLBACK
+
+// -------------------------
+// Bearish pullback tracking
+// -------------------------
+
+if structureState == BEAR_PULLBACK and not bearishBOS
+    if pendingLHActive
+        if na(pendingLH) or high > pendingLH
+            pendingLH := high
+            pendingLHBar := bar_index
+
+// =====================================================
+// OPTIONAL PENDING LEVEL VISUALS
+// =====================================================
+
+plot(showPendingLevels and pendingHLActive ? pendingHL : na,
+     "Pending HL",
+     color=color.new(pendingColor, 25),
+     linewidth=1,
+     style=plot.style_linebr)
+
+plot(showPendingLevels and pendingLHActive ? pendingLH : na,
+     "Pending LH",
+     color=color.new(pendingColor, 25),
+     linewidth=1,
+     style=plot.style_linebr)
